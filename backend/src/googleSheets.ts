@@ -458,8 +458,147 @@ export async function updateParticipantStatus(
   };
 }
 
+// 同一Workerインスタンス内の当日受付書き込み直列化キュー
+let walkinWriteQueue: Promise<void> = Promise.resolve();
+
+// 同時書き込み競合時の最大リトライ回数（初回＋最大3回）
+const MAX_WALKIN_CONFLICT_RETRIES = 3;
+
+// グリッド行数上限超過時に一度に拡張する最小行数
+const MIN_APPEND_SHEET_ROWS = 100;
+
 /**
- * 当日参加者をスプレッドシートの末尾（最初の空行）に新規登録
+ * 同一Workerインスタンス内の当日受付書き込み処理を直列化して実行
+ */
+function enqueueWalkinWrite<T>(task: () => Promise<T>): Promise<T> {
+  const resultPromise = walkinWriteQueue.then(task, task);
+  walkinWriteQueue = resultPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  return resultPromise;
+}
+
+/**
+ * C列（姓）・D列（名）の取得結果（C2:D）から、次に記録すべき行番号を算出
+ * - C列またはD列のいずれかが非空（前後空白・全角スペース除外）である最下行を特定し、その次の行番号を返す
+ * - 2行目以降に記入済み行が1件もない場合は 2 を返す
+ */
+export function determineNextWalkinRowNumber(nameRows: unknown[][]): number {
+  for (let i = nameRows.length - 1; i >= 0; i--) {
+    const row = Array.isArray(nameRows[i]) ? nameRows[i] : [];
+    const lastName = String(row[0] ?? '').trim();
+    const firstName = String(row[1] ?? '').trim();
+    if (lastName !== '' || firstName !== '') {
+      return i + 3; // 2行目開始 + (i + 1)
+    }
+  }
+  return 2;
+}
+
+/**
+ * シートの最大行数が書き込み対象行に満たない場合、appendDimension により行数を自動拡張
+ */
+async function expandSheetRowsIfNeeded(
+  spreadsheetId: string,
+  sheetName: string,
+  targetRowNumber: number,
+  token: string
+): Promise<boolean> {
+  const fields = encodeURIComponent('sheets.properties(sheetId,title,gridProperties.rowCount)');
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=${fields}`;
+  const metaResponse = await fetchWithExponentialBackoff(metaUrl, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  if (!metaResponse.ok) {
+    const errorBody = await metaResponse.text();
+    throw new Error(`シート情報の取得に失敗しました (${metaResponse.status}): ${errorBody}`);
+  }
+
+  const metaResult = (await metaResponse.json()) as {
+    sheets?: Array<{
+      properties?: {
+        sheetId?: number;
+        title?: string;
+        gridProperties?: { rowCount?: number };
+      };
+    }>;
+  };
+
+  const targetSheet = metaResult.sheets?.find((s) => s.properties?.title === sheetName);
+  const sheetId = targetSheet?.properties?.sheetId;
+  if (sheetId === undefined) {
+    throw new Error(`対象シート「${sheetName}」のメタデータが見つかりませんでした。`);
+  }
+
+  const currentRowCount = targetSheet?.properties?.gridProperties?.rowCount ?? 0;
+  if (targetRowNumber <= currentRowCount) {
+    return false;
+  }
+
+  const rowsToAdd = Math.max(MIN_APPEND_SHEET_ROWS, targetRowNumber - currentRowCount);
+  const batchUpdateUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`;
+  const batchResponse = await fetchWithExponentialBackoff(batchUpdateUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      requests: [
+        {
+          appendDimension: {
+            sheetId,
+            dimension: 'ROWS',
+            length: rowsToAdd,
+          },
+        },
+      ],
+    }),
+  });
+
+  if (!batchResponse.ok) {
+    const errorBody = await batchResponse.text();
+    throw new Error(`シート行数の自動拡張に失敗しました (${batchResponse.status}): ${errorBody}`);
+  }
+
+  console.log(
+    `[Walkin] シート行数を自動拡張しました: sheet=${sheetName}, +${rowsToAdd}行 (新総行数: ${currentRowCount + rowsToAdd})`
+  );
+  return true;
+}
+
+/**
+ * 指定行（A〜AA）へ当日参加者行データをPUT書き込み
+ */
+async function putWalkinRow(
+  spreadsheetId: string,
+  sheetName: string,
+  targetRowNumber: number,
+  rowValues: string[],
+  token: string
+): Promise<Response> {
+  const writeRange = `'${sheetName}'!A${targetRowNumber}:AA${targetRowNumber}`;
+  const writeUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(writeRange)}?valueInputOption=USER_ENTERED`;
+
+  return fetchWithExponentialBackoff(writeUrl, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      range: writeRange,
+      majorDimension: 'ROWS',
+      values: [rowValues],
+    }),
+  });
+}
+
+/**
+ * 当日参加者をスプレッドシートのC・D列（姓・名）最終記入行の次の行に新規登録
  */
 export async function appendWalkinParticipant(
   env: EnvironmentVariables,
@@ -541,69 +680,96 @@ export async function appendWalkinParticipant(
     newParticipant.cloakNumber, // AA [27]
   ];
 
-  // A〜F列を参照して最初の空行（チェックボックスのみの行を含む）を特定
-  const checkRange = encodeURIComponent(`'${sheetName}'!A2:F`);
-  const checkUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${checkRange}?valueRenderOption=FORMATTED_VALUE`;
-  const checkResponse = await fetchWithExponentialBackoff(checkUrl, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  // Phase 1 競合対策: 同一Workerインスタンス内の書き込みを直列化し、書き込み後にUUID検証＋リトライを実施
+  return enqueueWalkinWrite(async () => {
+    const checkRange = encodeURIComponent(`'${sheetName}'!C2:D`);
+    const checkUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${checkRange}?valueRenderOption=FORMATTED_VALUE`;
 
-  if (checkResponse.ok) {
-    const checkResult = (await checkResponse.json()) as { values?: string[][] };
-    const existingRows = checkResult.values || [];
-    let lastPopulatedIndex = -1;
-    for (let i = 0; i < existingRows.length; i++) {
-      const r = existingRows[i] || [];
-      if (r.some((cell) => String(cell || '').trim() !== '')) {
-        lastPopulatedIndex = i;
+    for (let attempt = 0; attempt <= MAX_WALKIN_CONFLICT_RETRIES; attempt++) {
+      // 1. C・D列（姓・名）のみを取得して最下記入行の次行を特定
+      const checkResponse = await fetchWithExponentialBackoff(checkUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (!checkResponse.ok) {
+        const errorBody = await checkResponse.text();
+        throw new Error(`書き込み対象行の特定（C・D列取得）に失敗しました (${checkResponse.status}): ${errorBody}`);
       }
+
+      const checkResult = (await checkResponse.json()) as { values?: unknown[][] };
+      const targetRowNumber = determineNextWalkinRowNumber(checkResult.values || []);
+
+      // 2. 指定行（A〜AA）へPUT書き込み（グリッド行数超過時は自動拡張して再書き込み）
+      let writeResponse = await putWalkinRow(spreadsheetId, sheetName, targetRowNumber, rowValues, token);
+
+      if (!writeResponse.ok) {
+        const errorBody = await writeResponse.text();
+        if (writeResponse.status === 400 && /exceeds grid limits/i.test(errorBody)) {
+          const expanded = await expandSheetRowsIfNeeded(spreadsheetId, sheetName, targetRowNumber, token);
+          if (expanded) {
+            writeResponse = await putWalkinRow(spreadsheetId, sheetName, targetRowNumber, rowValues, token);
+            if (!writeResponse.ok) {
+              const retryErrorBody = await writeResponse.text();
+              throw new Error(
+                `行拡張後の当日参加者データ書き込みに失敗しました (row=${targetRowNumber}, status=${writeResponse.status}): ${retryErrorBody}`
+              );
+            }
+          } else {
+            throw new Error(
+              `当日参加者データの書き込みに失敗しました (row=${targetRowNumber}, status=${writeResponse.status}): ${errorBody}`
+            );
+          }
+        } else {
+          throw new Error(
+            `当日参加者データの書き込みに失敗しました (row=${targetRowNumber}, status=${writeResponse.status}): ${errorBody}`
+          );
+        }
+      }
+
+      // 3. 書き込み後のUUID一致検証（別Workerインスタンスとの同時書き込み競合検知）
+      const verifyRange = `'${sheetName}'!A${targetRowNumber}`;
+      const verifyUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(verifyRange)}?valueRenderOption=FORMATTED_VALUE`;
+      const verifyResponse = await fetchWithExponentialBackoff(verifyUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (!verifyResponse.ok) {
+        console.warn(
+          `[Walkin] 書き込み後のID検証取得に失敗しましたが、PUT成功済みのため処理を完了します (status=${verifyResponse.status}, id=${generatedId}, row=${targetRowNumber})`
+        );
+        newParticipant.rowIndex = targetRowNumber;
+        return newParticipant;
+      }
+
+      const verifyResult = (await verifyResponse.json()) as { values?: unknown[][] };
+      const writtenId = String(verifyResult.values?.[0]?.[0] ?? '').trim();
+
+      if (writtenId === generatedId) {
+        console.log(`[Walkin] 当日参加者を記録しました: id=${generatedId}, row=${targetRowNumber}`);
+        newParticipant.rowIndex = targetRowNumber;
+        return newParticipant;
+      }
+
+      // 別リクエストによる上書き競合を検知
+      console.warn(
+        `[Walkin] 行${targetRowNumber}で同時書き込み競合を検知しました (expected=${generatedId}, actual=${writtenId || '(empty)'})。リトライ ${attempt + 1}/${MAX_WALKIN_CONFLICT_RETRIES}`
+      );
+
+      if (attempt < MAX_WALKIN_CONFLICT_RETRIES) {
+        const jitterWaitMs = 100 + Math.random() * 200;
+        await new Promise((resolve) => setTimeout(resolve, jitterWaitMs));
+        continue;
+      }
+
+      throw new Error(
+        `同時登録の競合により当日参加者データの確定に失敗しました (id=${generatedId})。お手数ですが再度お試しください。`
+      );
     }
-    const targetRowNumber = lastPopulatedIndex + 3; // 2行目開始 + (lastPopulatedIndex + 1)
-    const writeRange = `'${sheetName}'!A${targetRowNumber}:AA${targetRowNumber}`;
-    const writeUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(writeRange)}?valueInputOption=USER_ENTERED`;
 
-    const writeResponse = await fetchWithExponentialBackoff(writeUrl, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        range: writeRange,
-        majorDimension: 'ROWS',
-        values: [rowValues],
-      }),
-    });
-
-    if (writeResponse.ok) {
-      newParticipant.rowIndex = targetRowNumber;
-      return newParticipant;
-    }
-  }
-
-  const targetAppendRange = `'${sheetName}'!A:AA`;
-  const appendUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(targetAppendRange)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
-
-  const response = await fetchWithExponentialBackoff(appendUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      range: targetAppendRange,
-      majorDimension: 'ROWS',
-      values: [rowValues],
-    }),
+    throw new Error('当日参加者データの登録処理が完了できませんでした。');
   });
-
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`当日参加者データの追加に失敗しました (${response.status}): ${errorBody}`);
-  }
-
-  return newParticipant;
 }
 
 /**
